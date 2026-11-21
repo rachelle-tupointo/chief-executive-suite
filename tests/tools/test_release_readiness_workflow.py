@@ -127,6 +127,47 @@ def test_review_unavailable_is_inconclusive_and_recommends_no_ship(tmp_path):
     assert result["readiness"] == "inconclusive" and "Do not ship" in result["recommendation"]
 
 
+@pytest.mark.parametrize("chief", ["reality-checker", "@REALITY-CHECKER", "Testing Lead"])
+def test_testing_chief_cannot_be_reviewer(tmp_path, chief, monkeypatch):
+    registry = chief_registry(tmp_path)
+    registry.write_text(json.dumps({"Agency - Testing": {"chief": chief}}), encoding="utf-8")
+    home = tmp_path / "home"
+    if chief == "Testing Lead":
+        from tools import bot_mode_dm
+
+        original = bot_mode_dm._resolve_local_name
+
+        def resolve(target, roster, root):
+            return "reality-checker" if target == chief else original(target, roster, root)
+
+        monkeypatch.setattr(bot_mode_dm, "_resolve_local_name", resolve)
+    started = workflow.start(
+        home=home, session_id="session", chiefs_path=registry, release="v1", evidence_urls=[],
+        required_checks=["build"],
+        dispatch=lambda *_: {"status": "queued", "process_id": "proc-1", "delivery_id": "d1"},
+    )
+    captured(tmp_path, started)
+    calls = []
+    pending = finalize(tmp_path, started, dispatch=queued_dispatch(calls))
+    assert pending["specialist_process_ids"] == ["specialist-proc"]
+    specialist = json.loads(output(started))["checks"]
+    captured(tmp_path, started, body=json.dumps({"workflow_id": started["workflow_id"], "checks": specialist}),
+             pid="specialist-proc")
+
+    result = finalize(tmp_path, started, dispatch=queued_dispatch(calls))
+
+    assert [target for target, _ in calls] == ["builder"]
+    assert result["status"] == "completed"
+    assert result["checks"][0]["status"] == "passed"
+    assert result["readiness"] == "inconclusive"
+    assert result["review"]["self_review"]
+    assert not result["review"]["receipt_verified"]
+    assert "same profile" in result["error"]
+    assert finalize(tmp_path, started) == result
+    persisted = workflow._load(workflow._state_path(home, "session"))[started["workflow_id"]]
+    assert "review_process_id" not in persisted
+
+
 def test_reality_checker_cannot_review_own_required_check(tmp_path):
     s=start(tmp_path)
     data=json.loads(output(s)); data["checks"][0]["performed_by"]="reality-checker"

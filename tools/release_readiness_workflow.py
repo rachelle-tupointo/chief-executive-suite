@@ -230,6 +230,7 @@ def finalize(*, home: str | os.PathLike, session_id: str, workflow_id: str,
         return _resolve_local_name(target, roster, root) or target.casefold()
 
     chief_id = profile_id(item["chief"])
+    reviewer_profile_id = profile_id(checker_id)
     performers = {profile_id(check["performed_by"]) for check in normalized["checks"]}
 
     # Chief coordinates the work. Only a separate specialist receipt can substantiate a check.
@@ -242,7 +243,7 @@ def finalize(*, home: str | os.PathLike, session_id: str, workflow_id: str,
         if not performer or performer == chief_id:
             check.update(status="could_not_run", evidence_urls=[],
                          detail="No separate Testing specialist execution receipt for this check.")
-        elif performer != checker_id:
+        elif performer != reviewer_profile_id:
             grouped.setdefault(performer, []).append(check["id"])
     for name, check_ids in grouped.items():
         spec = specialists.get(name)
@@ -310,12 +311,12 @@ def finalize(*, home: str | os.PathLike, session_id: str, workflow_id: str,
     result = {**result, "checks": normalized["checks"]}
     normalized = release_readiness.validate_release_result(request, result)
 
-    # If the Reality Checker performed a specialist check, hand that check to the
-    # Chief's specialist pool. The Reality Checker then reviews only the specialists'
-    # findings, preserving reviewer independence.
-    if checker_id in performers:
+    if chief_id == reviewer_profile_id or reviewer_profile_id in performers:
         item["review_status"] = "inconclusive"
-        item["review_error"] = "Reality Checker performed a required check; independent review is not possible. Reassign that check to a specialist and restart the review."
+        if chief_id == reviewer_profile_id:
+            item["review_error"] = "Testing chief and Reality Checker resolve to the same profile. Assign distinct profiles and restart the review."
+        else:
+            item["review_error"] = "Reality Checker performed a required check; independent review is not possible. Reassign that check to a specialist and restart the review."
         card = {"status": "completed", "workflow_id": workflow_id, "chief": item["chief"],
                 "release": item["release"], "readiness": "inconclusive", "checks": normalized["checks"],
                 "review": {"reviewer_id": checker_id, "status": "incomplete", "receipt_verified": False,
@@ -411,7 +412,7 @@ def finalize(*, home: str | os.PathLike, session_id: str, workflow_id: str,
         review_urls = review.get("evidence_urls") if isinstance(review, Mapping) else None
         verified = (isinstance(review, Mapping) and review.get("id") == checker_id
                     and review.get("status") == "completed" and _has_evidence(review_urls)
-                    and all_findings_evidenced and not contradictory and checker_id not in performers)
+                    and all_findings_evidenced and not contradictory and chief_id != reviewer_profile_id and reviewer_profile_id not in performers)
         if verified:
             result = {**result, "reviewer": dict(review), "performers": result.get("performers", {})}
             normalized = release_readiness.validate_release_result(request, result)
