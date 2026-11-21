@@ -42,6 +42,8 @@ export interface Step {
   toolCalls?: ToolCallSpec[]
   /** Hold the stream after the first text (or reasoning) chunk until the gate opens. */
   holdAfterFirstChunk?: Gate
+  /** Derive a deterministic response from the actual correlated request. */
+  resolve?: (messages: any[]) => Step
 }
 
 export interface RecordedCompletion {
@@ -284,7 +286,8 @@ export function startScriptedProvider(): Promise<ScriptedProvider> {
       const steps = marker ? scripts.get(marker) : byPrompt?.steps
       // Unscripted traffic (auxiliary calls, a marker-less prompt) gets a
       // fixed short answer; it is recorded, never matched to a scenario.
-      const step: Step = steps?.[Math.min(stepIndex, steps.length - 1)] ?? { text: ['ok'] }
+      const selected: Step = steps?.[Math.min(stepIndex, steps.length - 1)] ?? { text: ['ok'] }
+      const step = selected.resolve ? selected.resolve(messages) : selected
       const model = typeof body.model === 'string' ? body.model : 'mock-model'
 
       const rec: RecordedCompletion = {

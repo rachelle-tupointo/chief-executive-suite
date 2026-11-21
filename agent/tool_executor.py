@@ -1670,6 +1670,11 @@ def _resolve_sequential_dispatch(agent, ref: _ToolCallRef, messages: list) -> _S
     function_name, function_args, effective_task_id, tool_call_id, middleware_trace = (
         ref.name, ref.args, ref.task_id, ref.call_id, ref.trace,
     )
+    if function_name == "message_agent" and isinstance(function_args.get("release_review"), dict):
+        from tools.bot_mode_dm import message_agent_tool
+        return _SequentialDispatch(lambda next_args: message_agent_tool(
+            target=next_args.get("target", ""), message=next_args.get("message", ""),
+            task_id=effective_task_id, agent=agent, release_review=next_args["release_review"]), finish_in_finally=False)
     if function_name != "delegate_task" and function_name in INLINE_TOOL_EXECUTORS:
         # Agent-level tools that need live AIAgent state; table shared with invoke_tool.
         inline_executor = INLINE_TOOL_EXECUTORS[function_name]

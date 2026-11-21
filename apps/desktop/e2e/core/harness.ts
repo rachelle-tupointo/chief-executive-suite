@@ -40,6 +40,11 @@ export interface CoreSandbox {
  */
 export function createCoreSandbox(label: string): CoreSandbox {
   const parent = process.env.HERMES_E2E_CORE_ROOT || os.tmpdir()
+  // Windows root-relative paths (for example MSYS /tmp) pass isAbsolute but
+  // Electron's setPath rejects them. Fail before starting a native process.
+  if (process.platform === 'win32' && !/^(?:[a-z]:[\\/]|\\\\[^\\]+\\[^\\]+)/i.test(parent)) {
+    throw new Error(`HERMES_E2E_CORE_ROOT must be a fully qualified Windows path; got ${JSON.stringify(parent)}`)
+  }
   fs.mkdirSync(parent, { recursive: true })
   const root = fs.mkdtempSync(path.join(parent, `core-${label}-`))
   const home = path.join(root, 'home')
@@ -71,7 +76,7 @@ export function createCoreSandbox(label: string): CoreSandbox {
     userDataDir,
     cleanup: () => {
       if (!process.env.HERMES_E2E_CORE_KEEP) {
-        fs.rmSync(root, { recursive: true, force: true })
+        fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
       }
     }
   }
@@ -131,8 +136,21 @@ export function coreAppEnv(sandbox: CoreSandbox, extra: Record<string, string> =
     env[key] = value
   }
 
+  const windowsProfile: Record<string, string> = process.platform === 'win32'
+    ? {
+        USERPROFILE: sandbox.home,
+        APPDATA: path.join(sandbox.home, 'AppData', 'Roaming'),
+        LOCALAPPDATA: path.join(sandbox.home, 'AppData', 'Local')
+      }
+    : {}
+  if (windowsProfile.APPDATA && windowsProfile.LOCALAPPDATA) {
+    fs.mkdirSync(windowsProfile.APPDATA, { recursive: true })
+    fs.mkdirSync(windowsProfile.LOCALAPPDATA, { recursive: true })
+  }
+
   return {
     ...env,
+    ...windowsProfile,
     PATH: `${sandbox.bin}${path.delimiter}${env.PATH ?? ''}`,
     HOME: sandbox.home,
     HERMES_HOME: sandbox.hermesHome,

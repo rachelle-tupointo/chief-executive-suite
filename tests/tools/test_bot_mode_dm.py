@@ -141,6 +141,27 @@ def test_config_toggle_disables_injection(tmp_path):
     assert agent.tools == []
 
 
+def test_main_agent_allowlist_controls_injection_and_dispatch(tmp_path):
+    home = _managed_home(tmp_path, teammates=("solo", "researcher"))
+    (home / "config.yaml").write_text(
+        "bot_mode:\n  delegating_profiles: [default, solo]\n", encoding="utf-8",
+    )
+
+    for profile_home in (home, home / "profiles" / "solo"):
+        agent = _FakeAgent(profile_home, title="Ordinary chat")
+        assert bot_mode_dm.ensure_message_agent_tool(agent)
+        result = json.loads(bot_mode_dm.message_agent_tool(target="missing", message="Work", agent=agent))
+        assert "researcher" in result["teammates"]
+        agent._bot_mode_protocol = False
+        denied = json.loads(bot_mode_dm.message_agent_tool(target="missing", message="Work", agent=agent))
+        assert "authorized main-agent session" in denied["error"]
+
+    agent = _FakeAgent(home / "profiles" / "researcher", title="Ordinary chat")
+    assert not bot_mode_dm.ensure_message_agent_tool(agent)
+    result = json.loads(bot_mode_dm.message_agent_tool(target="solo", message="Work", agent=agent))
+    assert "authorized main-agent session" in result["error"]
+
+
 def test_schema_never_in_global_registry():
     """message_agent must not be registered/toolset-reachable anywhere."""
     from tools.registry import registry

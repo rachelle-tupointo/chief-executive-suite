@@ -19,6 +19,7 @@ import { SetupBeatTool } from '@/components/assistant-ui/setup-beat/setup-beat-t
 import { setThemeCall } from '@/components/assistant-ui/theme-picker/args'
 import { ThemeTool } from '@/components/assistant-ui/theme-picker/theme-tool'
 import { AgentDeliveryNotice, deliveryTargetFromCommand } from '@/components/assistant-ui/thread/agent-delivery'
+import { releaseReviewFromToolData, ReleaseReviewTool } from '@/components/assistant-ui/thread/release-review'
 import { TimelineTimestamp } from '@/components/assistant-ui/thread/timeline-timestamp'
 import { DelegateTool } from '@/components/assistant-ui/tool/delegate'
 import { ToolFallback, ToolGroupSlot } from '@/components/assistant-ui/tool/fallback'
@@ -148,6 +149,12 @@ const ChainToolFallback: FC<TimelineToolCallProps> = props => {
   // todo parts are hoisted to a dedicated panel above the message content.
   if (isTodoToolName(props.toolName)) {
     return null
+  }
+
+  // Specialized release-review payloads are owned by message_agent. Keep all
+  // other calls on their existing rendering path.
+  if (props.toolName === 'message_agent' && releaseReviewFromToolData(props.args, props.result)) {
+    return <ReleaseReviewTool {...props} />
   }
 
   // An inter-agent delivery run through the terminal tool renders as the

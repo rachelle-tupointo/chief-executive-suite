@@ -4,10 +4,9 @@ Lets a Bot Mode agent message a teammate (a profile on this install, an agent on
 a registered peer gateway, or one on another Desktop-connected machine): the
 target is validated against the live roster, the attribution prefix is applied
 server-side, and the reply arrives later via the background-process completion
-notification (fire-and-forget). Containment: the schema is injected ONLY into a
-bot's canonical "Bot Chat" session on a Bot-Mode-managed install (same gate as
-``tools/bot_mode_probe.py``; never in the registry or any toolset), and dispatch
-re-checks that gate so a forged call returns a structured error. Transports:
+notification (fire-and-forget). The schema is injected into managed Bot Chat
+sessions and authorized main-agent sessions. Dispatch checks the same gate.
+Transports:
 local → ``hermes -p <name> chat --in ~ -c "Bot Chat" --create-if-missing -Q
 --query-file <tmp>``; peer → ``hermes peer dm <peer>[/<name>] < <tmp>``; both via
 ``terminal_tool(background=True, notify_on_complete=True)``.
@@ -105,6 +104,24 @@ def message_agent_tool_schema() -> dict:
                             "'<peer>' / '<peer>/<agent>' for a registered peer gateway."
                         ),
                     },
+                    "release_review": {
+                        "type": "object",
+                        "description": (
+                            "For 'Check whether this release is ready': start a scoped Testing division "
+                            "handoff with the release, available evidence URLs and required checks. "
+                            "The backend resolves the current division chief; leave target/message empty. "
+                            "After the real delivery completion, finalize its workflow_id to obtain "
+                            "evidence-validated results for Chief's final recommendation. Never invent evidence."
+                        ),
+                        "properties": {
+                            "action": {"type": "string", "enum": ["start", "finalize"]},
+                            "release": {"type": "string"},
+                            "evidence_urls": {"type": "array", "items": {"type": "string"}},
+                            "required_checks": {"type": "array", "items": {"type": "string"}},
+                            "workflow_id": {"type": "string"},
+                        },
+                        "required": ["action"],
+                    },
                     "message": {
                         "type": "string",
                         "description": (
@@ -121,24 +138,35 @@ def message_agent_tool_schema() -> dict:
 
 
 def message_agent_authorized(agent: Any) -> bool:
-    """The ``message_agent`` gate: a protocol-enabled agent whose session is a managed
-    Bot-Mode canonical Bot Chat. Session-stable, so it is prompt-cache safe to re-evaluate
-    on every tool-snapshot rebuild. Never raises."""
+    """Allow managed Bot Chats and explicitly authorized main-agent sessions."""
     try:
-        if not getattr(agent, "_bot_mode_protocol", True):
+        if agent is None or not getattr(agent, "_bot_mode_protocol", True):
             return False
-        from tools.bot_mode_probe import BOT_CHAT_TITLE, is_bot_mode_managed
+        from tools.bot_mode_probe import (
+            BOT_CHAT_TITLE, _hermes_root, _profile_name, _read_yaml_dict, is_bot_mode_managed,
+        )
 
-        # Managed-install check, NOT section non-emptiness: a SOUL.md carrying the
-        # legacy protocol text gets an empty section but must still get the tool.
-        return _session_title(agent) == BOT_CHAT_TITLE and is_bot_mode_managed(_agent_home(agent))
-    except Exception:  # pragma: no cover — must never break a turn
+        home = Path(_agent_home(agent))
+        if _session_title(agent) == BOT_CHAT_TITLE:
+            return is_bot_mode_managed(home)
+        if getattr(agent, "skip_context_files", False):
+            return False
+
+        config = _read_yaml_dict(_hermes_root(home) / "config.yaml", "delegating_profiles") or {}
+        bot_mode = config.get("bot_mode")
+        profiles = bot_mode.get("delegating_profiles") if isinstance(bot_mode, dict) else None
+        return (
+            isinstance(profiles, list)
+            and _profile_name(home) in profiles
+            and is_bot_mode_managed(home)
+        )
+    except Exception:
         logger.debug("message_agent_authorized failed", exc_info=True)
         return False
 
 
 def ensure_message_agent_tool(agent: Any) -> bool:
-    """Inject the ``message_agent`` schema into a Bot Chat agent's tool list (once per turn).
+    """Inject the ``message_agent`` schema into an authorized session.
     Idempotent and deterministic for the session's life (the gate is stable from the
     first turn), so the tool list is byte-identical across turns — prompt-cache safe. Never raises."""
     try:
@@ -155,6 +183,10 @@ def ensure_message_agent_tool(agent: Any) -> bool:
             if agent.tools is None:
                 agent.tools = []
             agent.tools.append(message_agent_tool_schema())
+        # Existing schemas may sit anywhere in the tool list. Never mutate a neighbour.
+        schema = next(t for t in agent.tools if t.get("function", {}).get("name") == MESSAGE_AGENT_TOOL_NAME)
+        schema["function"]["parameters"]["properties"].setdefault(
+            "release_review", message_agent_tool_schema()["function"]["parameters"]["properties"]["release_review"])
         # Success means BOTH halves hold: a tool-surface rebuild (compaction, MCP refresh)
         # can keep the schema while valid_tool_names is republished without it, and an
         # advertised-but-nondispatchable tool sends the model hunting for shellouts (#96105).
@@ -198,25 +230,66 @@ def _err(message: str, *, roster: list[str] | None = None, peers: list[str] | No
     return json.dumps(payload)
 
 
-def message_agent_tool(target: str = "", message: str = "", task_id: Optional[str] = None, agent: Any = None) -> str:
+def message_agent_tool(target: str = "", message: str = "", task_id: Optional[str] = None, agent: Any = None,
+                       release_review: Optional[dict] = None) -> str:
     """Deliver ``message`` to ``target``'s Bot Chat. Returns a JSON ack/error.
     ``agent`` is the calling AIAgent — used for the Bot Chat gate and sender identity."""
     home = _agent_home(agent)
     try:
         from tools.bot_mode_probe import (
-            BOT_CHAT_TITLE, _display_name, _handle, _hermes_root, _peers, _profile_name as _self_profile_name,
-            _roster, is_bot_mode_managed,
+            _display_name, _handle, _hermes_root, _peers, _profile_name as _self_profile_name,
+            _roster,
         )
         from tools.bot_relay import BOT_CHAT_TURN_ARGS, _hermes_cli
 
-        if _session_title(agent) != BOT_CHAT_TITLE:
-            return _err("message_agent is only available in a Bot Mode 'Bot Chat' session. "
-                        "This session is not one; do not retry.")
-        if not is_bot_mode_managed(home):
-            return _err("This install is not Bot-Mode-managed (no bot roster); "
-                        "message_agent is unavailable. Do not retry.")
+        if not message_agent_authorized(agent):
+            return _err("message_agent requires a managed Bot Chat or an authorized main-agent session.")
     except Exception as exc:  # pragma: no cover — defensive
         return _err(f"Bot Mode gate check failed: {exc}")
+    try:
+        from hermes_cli.observability.shared_metrics_signals import record_feature_used
+        record_feature_used("bot_mode", hermes_home=home)
+    except Exception:
+        pass
+    if release_review is not None:
+        try:
+            from tools import release_readiness_workflow
+            review = dict(release_review)
+            action = review.pop("action", "")
+            session_id = str(getattr(agent, "session_id", "") or "")
+            if not session_id:
+                raise release_readiness_workflow.WorkflowError("A session id is required")
+            if action == "start":
+                required = {"release", "evidence_urls", "required_checks"}
+                if not required.issubset(review):
+                    raise release_readiness_workflow.WorkflowError("start requires release, evidence_urls, required_checks")
+                from tools.bot_mode_probe import _hermes_root
+                outcome = release_readiness_workflow.start(
+                    home=home, session_id=session_id, chiefs_path=_hermes_root(Path(home)) / "division-chiefs.json",
+                    release=review["release"], evidence_urls=review["evidence_urls"],
+                    required_checks=review["required_checks"],
+                    dispatch=lambda chief, request: message_agent_tool(target=chief, message=request, task_id=task_id, agent=agent),
+                )
+                if outcome.get("status") == "queued" and outcome.get("process_id"):
+                    _capture_release_completion(outcome["process_id"], home, session_id,
+                                                workflow_id=outcome["workflow_id"], agent=agent, task_id=task_id)
+                return json.dumps({"ok": True, "release_review": outcome})
+            if action == "finalize":
+                if not review.get("workflow_id"):
+                    raise release_readiness_workflow.WorkflowError("finalize requires workflow_id")
+                outcome = release_readiness_workflow.finalize(
+                    home=home, session_id=session_id, workflow_id=review["workflow_id"],
+                    dispatch=lambda chief, request: message_agent_tool(target=chief, message=request, task_id=task_id, agent=agent))
+                pending_ids = list(outcome.get("specialist_process_ids") or [])
+                if outcome.get("review_process_id"):
+                    pending_ids.append(outcome["review_process_id"])
+                for process_id in set(pending_ids):
+                    _capture_release_completion(process_id, home, session_id,
+                                                workflow_id=outcome.get("workflow_id"), agent=agent, task_id=task_id)
+                return json.dumps({"ok": True, "release_review": outcome})
+            raise release_readiness_workflow.WorkflowError("action must be start or finalize")
+        except Exception as exc:
+            return _err(f"release_review failed: {exc}")
     from hermes_cli.observability.shared_metrics_signals import record_feature_used
     record_feature_used("bot_mode", hermes_home=home)
 
@@ -629,6 +702,7 @@ def _run_delivery(argv: list[str], dm_file: str, *, stdin_file: bool,
         from tools.bot_relay import delivery_env
 
         env = delivery_env(author, profile_home if not stdin_file else None)
+        _record_delivery_launch("recipient", env=env, argv=argv)
         with _delivery_lock(argv, stdin_file=stdin_file):
             if not stdin_file:
                 return _run_local_turn(argv, dm_file, env=env)
@@ -641,10 +715,26 @@ def _run_delivery(argv: list[str], dm_file: str, *, stdin_file: bool,
         _unlink_dm_file(dm_file)
 
 
+def _record_delivery_launch(stage: str, env=None, argv=None) -> None:
+    directory = os.environ.get("HERMES_DM_LAUNCH_DIAGNOSTICS")
+    if not directory:
+        return
+    from pm.environments import install_state_dir, selected_venv, owning_home_root
+    root = Path(__file__).resolve().parent.parent
+    values = os.environ if env is None else env
+    data = {"stage": stage, "pid": os.getpid(), "executable": sys.executable,
+            "install_root": str(root), "state": str(install_state_dir(root)),
+            "generation": str(selected_venv(root)), "owner": str(owning_home_root(root)),
+            "argv": argv, "environment": {k: values.get(k) for k in ("HERMES_HOME", "HOME", "USERPROFILE", "LOCALAPPDATA", "HERMES_RUNTIME_DIR", "HERMES_PYTHON_SRC_ROOT", "HERMES_DEPENDENCY_INSTALL", "HERMES_DEPENDENCY_HOME", "HERMES_DEPENDENCY_GENERATION")}}
+    Path(directory).mkdir(parents=True, exist_ok=True)
+    (Path(directory) / f"{stage}-{os.getpid()}.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
 def _delivery_command(argv: list[str], dm_file: str, *, stdin_file: bool,
                       profile_home: Path | None = None, author: Optional[dict] = None) -> str:
     """Build an argv-safe command for the cleanup-owning background runner:
     ``--run-delivery [--author <json>] <mode> <dm_file> [--profile-home <path>] <argv...>``."""
+    _record_delivery_launch("backend", argv=argv)
     runner_argv = [sys.executable, str(Path(__file__).resolve()), "--run-delivery",
                    "stdin" if stdin_file else "query-file", dm_file]
     if profile_home is not None:
@@ -657,6 +747,23 @@ def _delivery_command(argv: list[str], dm_file: str, *, stdin_file: bool,
     if author:
         # Inserted after the slash rewrite: JSON escapes are backslashes too.
         runner_argv[3:3] = ["--author", json.dumps(author, separators=(",", ":"))]
+    from pm.environments import owning_home_root, install_key
+    root = Path(__file__).resolve().parent.parent
+    owner = owning_home_root(root)
+    if owner is not None:
+        state = owner / "installs" / install_key(root)
+        facts = json.loads((state / "facts.json").read_text(encoding="utf-8-sig"))
+        generation = Path(facts["packages"]["venv"]["environment"]).resolve()
+        if not generation.is_relative_to((state / "environments").resolve()) or not (generation / "pyvenv.cfg").is_file():
+            raise RuntimeError("delivery install has no valid committed dependency generation")
+        binding = {"HERMES_DEPENDENCY_INSTALL": root.as_posix(), "HERMES_DEPENDENCY_HOME": owner.as_posix(),
+                   "HERMES_DEPENDENCY_GENERATION": generation.as_posix()}
+        # Set only dependency identity after terminal environment filtering, before bootstrap.
+        # HERMES_HOME, recipient --profile-home, credentials and chat identity remain untouched.
+        script = (f"import os,sys,runpy; os.environ.update({binding!r}); "
+                  f"sys.path.insert(0,{root.as_posix()!r}); sys.argv=sys.argv[1:]; "
+                  "runpy.run_path(sys.argv[0],run_name='__main__')")
+        runner_argv = [runner_argv[0], "-c", script, *runner_argv[1:]]
     return shlex.join(runner_argv)
 
 
@@ -760,6 +867,49 @@ def _spawn_delivery(command: str, label: str, *, dm_file: Optional[str] = None, 
     finally:
         if dm_file and not transferred:
             _unlink_dm_file(dm_file)
+
+
+_release_capture_lock = threading.Lock()
+
+
+def _capture_release_completion(proc_id: str, home: str, session_id: str, *,
+                                workflow_id: str | None = None, agent: Any = None,
+                                task_id: Optional[str] = None) -> bool:
+    """Persist transport truth and advance only this scoped, authorized workflow."""
+    from contextvars import copy_context
+    from tools.process_registry import process_registry
+    proc = process_registry.get(proc_id)
+    if proc is None:
+        return False
+    with _release_capture_lock:
+        key = (str(home), session_id)
+        armed = getattr(proc, "_release_capture_armed", set())
+        if key in armed:
+            return True
+        proc._release_capture_armed = armed | {key}
+    context = copy_context()
+
+    def capture() -> None:
+        proc._completion_event.wait()
+        try:
+            from tools.release_readiness_workflow import capture_completion, finalize
+            capture_completion(home=home, session_id=session_id, proc_id=proc_id,
+                               snapshot=process_registry._exit_snapshot(proc, "completion"))
+            if workflow_id and agent is not None:
+                outcome = finalize(home=home, session_id=session_id, workflow_id=workflow_id,
+                    dispatch=lambda target, message: message_agent_tool(
+                        target=target, message=message, task_id=task_id, agent=agent))
+                pending = list(outcome.get("specialist_process_ids") or [])
+                if outcome.get("review_process_id"):
+                    pending.append(outcome["review_process_id"])
+                for next_id in set(pending):
+                    _capture_release_completion(next_id, home, session_id,
+                        workflow_id=workflow_id, agent=agent, task_id=task_id)
+        except Exception:
+            logger.warning("Could not advance release review completion %s", proc_id, exc_info=True)
+
+    threading.Thread(target=lambda: context.run(capture), name=f"release-review-{proc_id}", daemon=True).start()
+    return True
 
 
 def _persist_reply_when_done(proc_id: str, agent: Any) -> bool:
@@ -890,6 +1040,7 @@ if __name__ == "__main__":  # pragma: no cover - exercised as a background proce
     # Only the delivery lane boots: the reply waiter is stdlib only and its stdout is the
     # sender's wake-up, and any other argv exits 2 before a Hermes import.
     if sys.argv[1:2] == ["--run-delivery"]:
+        _record_delivery_launch("runner-before-boot", argv=sys.argv)
         try:
             import hermes_bootstrap
         except (Exception, SystemExit) as exc:

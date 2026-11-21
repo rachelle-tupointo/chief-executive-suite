@@ -35,7 +35,18 @@ def installs_root() -> Path:
 
 
 def install_state_dir(project_root: Path) -> Path:
-    return installs_root() / install_key(project_root)
+    # A delivery may borrow an already-running install without borrowing its chat/profile.
+    # Scope the binding to this exact checkout; unrelated installs retain normal lookup.
+    import os
+    root = Path(project_root).resolve()
+    bound_root = os.environ.get("HERMES_DEPENDENCY_INSTALL")
+    bound_home = os.environ.get("HERMES_DEPENDENCY_HOME")
+    if bound_root and bound_home and Path(bound_root).resolve() == root:
+        home = Path(bound_home)
+        if not home.is_absolute():
+            raise RuntimeError("dependency binding home must be absolute")
+        return home / "installs" / install_key(root)
+    return installs_root() / install_key(root)
 
 
 def owning_home_root(project_root: Path) -> Path | None:
@@ -311,6 +322,12 @@ def _recorded_venv(project_root: Path) -> Path | None:
         return None
     if not isinstance(value, str):
         raise RuntimeError("invalid dependency environment path")
+    import os
+    pinned = os.environ.get("HERMES_DEPENDENCY_GENERATION")
+    bound_root = os.environ.get("HERMES_DEPENDENCY_INSTALL")
+    if pinned and bound_root and Path(bound_root).resolve() == Path(project_root).resolve():
+        if Path(pinned).resolve() != Path(value).resolve():
+            raise RuntimeError("committed dependency generation changed during delivery; relaunch the assignment")
     environment = Path(value).resolve()
     generations = install_state_dir(project_root) / "environments"
     if not environment.is_relative_to(generations.resolve()) or not (environment / "pyvenv.cfg").is_file():
