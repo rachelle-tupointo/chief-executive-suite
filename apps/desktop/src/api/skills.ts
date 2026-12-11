@@ -1,6 +1,7 @@
 import type {
   OfficialSkillInfo,
   SkillHubPreview,
+  SkillHubResult,
   SkillHubScanResult,
   SkillHubSearchResponse,
   SkillHubSourcesResponse,
@@ -127,6 +128,28 @@ export function searchSkillsHub(
     path: `/api/skills/hub/search?${params.toString()}`,
     timeoutMs: HUB_REQUEST_TIMEOUT_MS
   })
+}
+
+export function browseCapabilitySkills(query: string, profile: ProfileScope): Promise<SkillHubResult[]> {
+  if (!query) {
+    return window.hermesDesktop
+      .api<SkillHubSourcesResponse>({
+        ...capabilityScoped(profile),
+        path: '/api/skills/hub/sources',
+        timeoutMs: HUB_REQUEST_TIMEOUT_MS
+      })
+      .then(data => data.featured)
+  }
+
+  const params = new URLSearchParams({ q: query, source: 'all', limit: '50' })
+
+  return window.hermesDesktop
+    .api<SkillHubSearchResponse>({
+      ...capabilityScoped(profile),
+      path: `/api/skills/hub/search?${params.toString()}`,
+      timeoutMs: HUB_REQUEST_TIMEOUT_MS
+    })
+    .then(data => data.results)
 }
 
 export function previewSkillHub(identifier: string, profile?: ProfileScope): Promise<SkillHubPreview> {
